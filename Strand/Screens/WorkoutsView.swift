@@ -49,6 +49,9 @@ struct WorkoutsView: View {
     /// demand. nil means the full history is loaded (the user expanded to "All"). Preview rows are treated
     /// as fully loaded (nil) so the preview path is unchanged.
     @State private var loadedWindowDays: Int?
+    /// Orders overlapping loads: a slow older read must not overwrite the result of a newer one.
+    @State private var startedLoads = 0
+    @State private var publishedLoad = 0
     private let usesPreviewRows: Bool
 
     /// #797: trailing-day window the FIRST workouts read is bounded to, so first paint never sorts a
@@ -138,15 +141,7 @@ struct WorkoutsView: View {
         }
         .task(id: repo.refreshSeq) {
             guard !usesPreviewRows else { return }
-            // #797: read only the currently-loaded window (bounded on first paint), not the whole history.
-            let r = await repo.workoutRows(days: loadedWindowDays ?? 4000)
-            allRows = r
-            let wasLoaded = loaded
-            loaded = true
-            if !wasLoaded {
-                range = defaultRange(for: r)
-                seededInitialRange = true
-            }
+            await reload()
         }
         .onAppear {
             // Preview-seeded rows skip `.task`; still choose a range that has data.
@@ -217,8 +212,26 @@ struct WorkoutsView: View {
     /// Re-read every source after a mutation so the screen reflects the new state immediately.
     /// Keeps the user's current range — only the initial load picks a default — and the auto-widen
     /// (`effectiveRange`) still covers a now-empty window.
+    ///
+    /// #797: reads only the currently-loaded window (bounded on first paint), not the whole history. The
+    /// first load paints the stored rows straight away and swaps in the HR-reconciled ones when ready
+    /// (that step reads raw HR for up to 300 workouts). Later loads publish once, so shown HR never flickers.
     private func reload() async {
-        allRows = await repo.workoutRows(days: loadedWindowDays ?? 4000)
+        startedLoads += 1
+        let load = startedLoads
+        let rows = await repo.workoutRows(days: loadedWindowDays ?? 4000, reconcilingHr: false)
+        if !loaded { publish(rows, load: load) }
+        publish(await repo.reconcileWorkoutHr(rows), load: load)
+    }
+
+    private func publish(_ rows: [WorkoutRow], load: Int) {
+        guard load >= publishedLoad else { return }
+        publishedLoad = load
+        allRows = rows
+        guard !loaded else { return }
+        loaded = true
+        range = defaultRange(for: rows)
+        seededInitialRange = true
     }
 
     /// #797: page the FULL workout history in when the user selects a range wider than the bounded
@@ -230,7 +243,7 @@ struct WorkoutsView: View {
         // A bounded range that fits inside what's already loaded needs no wider read.
         if let pickedDays = picked.days, pickedDays <= (loadedWindowDays ?? 0) { return }
         loadedWindowDays = nil
-        allRows = await repo.workoutRows(days: 4000)
+        await reload()
     }
 
     // MARK: - Post-log activity-cost note (#439)

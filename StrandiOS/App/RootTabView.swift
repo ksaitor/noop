@@ -166,7 +166,8 @@ struct RootTabView: View {
         case .live:
             quickScreen(LiveView())
         case .workout:
-            quickScreen(WorkoutsView())
+            // Straight to the sport picker, not the Workouts history: starting must not wait on a load.
+            QuickStartWorkoutView(onClose: { quickAction = nil })
         case .journal:
             quickScreen(InsightsView())
         case .breathe:
@@ -401,6 +402,26 @@ private struct MoreRow<Destination: View>: View {
 private enum QuickAction: Int, Identifiable {
     case menu, live, workout, journal, breathe
     var id: Int { rawValue }
+}
+
+/// "Start workout" from the quick actions: the sport picker, then the in-exercise screen in the same
+/// sheet (no dismiss / re-present between them). Opens on the in-exercise screen if a workout is running.
+private struct QuickStartWorkoutView: View {
+    @EnvironmentObject private var model: AppModel
+    let onClose: () -> Void
+    /// Latches once the live screen is up, so ending the workout closes the sheet without the picker
+    /// flashing back during the dismissal.
+    @State private var showsLive = false
+
+    var body: some View {
+        if showsLive || model.activeWorkout != nil {
+            LiveWorkoutView(onClose: onClose)
+                .noopSheetPresentation(largeFirst: true)
+                .onAppear { showsLive = true }
+        } else {
+            StartWorkoutSheet(dismissesOnStart: false) { model.startWorkout(sport: $0) }
+        }
+    }
 }
 
 /// The bottom sheet of quick actions presented by the centre FAB. Spec bottom sheet: surfaceOverlay
