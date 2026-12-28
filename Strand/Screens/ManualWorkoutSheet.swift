@@ -304,12 +304,25 @@ struct StartWorkoutSheet: View {
     /// Called with the chosen sport name once the user taps Start. The host wires this to
     /// `model.startWorkout(sport:)` (and presents the live workout view, as it does today).
     let onStart: (_ sport: String) -> Void
+    /// False when the host swaps this view for the live workout inside the same sheet.
+    private let dismissesOnStart: Bool
 
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
-    @State private var selected = WorkoutCatalog.defaultSportName
+    /// Recent sports lead the list and the latest is pre-selected, so repeating it is one tap. Read from
+    /// the `UserDefaults` cache: this sheet must never wait on the database.
+    @State private var recents: [String]
+    @State private var selected: String
 
-    private var filtered: [WorkoutCatalog.Sport] { WorkoutCatalog.matching(query) }
+    init(dismissesOnStart: Bool = true, onStart: @escaping (_ sport: String) -> Void) {
+        self.dismissesOnStart = dismissesOnStart
+        self.onStart = onStart
+        let recents = RecentSports.load()
+        _recents = State(initialValue: recents)
+        _selected = State(initialValue: recents.first ?? WorkoutCatalog.defaultSportName)
+    }
+
+    private var filtered: [WorkoutCatalog.Sport] { WorkoutCatalog.matching(query, recents: recents) }
     private var inputShape: RoundedRectangle { RoundedRectangle(cornerRadius: 10, style: .continuous) }
 
     var body: some View {
@@ -379,7 +392,7 @@ struct StartWorkoutSheet: View {
                 Spacer()
                 NoopButton("Start \(selected)", systemImage: "figure.run", kind: .primary) {
                     onStart(selected)
-                    dismiss()
+                    if dismissesOnStart { dismiss() }
                 }
                 .accessibilityLabel("Start \(selected)")
             }

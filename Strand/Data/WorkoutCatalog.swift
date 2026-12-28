@@ -89,4 +89,14 @@ enum WorkoutCatalog {
         guard !q.isEmpty else { return all }
         return all.filter { $0.name.range(of: q, options: .caseInsensitive) != nil }
     }
+
+    /// `matching(_:)` with the user's `recents` (newest first) moved to the top. A recent sport that is
+    /// not in the catalogue is offered too, so an imported or free-typed name can be started again.
+    static func matching(_ query: String, recents: [String]) -> [Sport] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        let top = recents
+            .filter { q.isEmpty || $0.range(of: q, options: .caseInsensitive) != nil }
+            .map { sport(named: $0) ?? Sport(name: $0, isDistanceSport: false) }
+        return top + matching(query).filter { !top.contains($0) }
+    }
 }
