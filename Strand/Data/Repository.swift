@@ -2866,7 +2866,10 @@ final class Repository: ObservableObject {
     /// dismissible and exportable; new scoring passes neither create nor reconcile them (#2187).
     /// Dismissed spans are still filtered HERE so every consumer (Workouts, Today, Coach) preserves the
     /// user's prior "not a workout" decisions and the confirmation card cannot resurrect those windows.
-    func workoutRows(days: Int = 4000) async -> [WorkoutRow] {
+    ///
+    /// `reconcilingHr: false` skips the HR-trace reconcile, which reads raw HR per workout and dominates the
+    /// cost; a screen can paint those rows at once and swap in the reconciled ones when they are ready.
+    func workoutRows(days: Int = 4000, reconcilingHr: Bool = true) async -> [WorkoutRow] {
         guard let store = await ensureStore() else { return [] }
         let now = Int(Date().timeIntervalSince1970)
         let lo = now - days * 86_400, hi = now + 86_400
@@ -2901,7 +2904,13 @@ final class Repository: ObservableObject {
             deduped = WorkoutSource.dedupCrossSource(filtered)
         }
         let visible = deduped.sorted { $0.startTs > $1.startTs }
-        return await reconcileWorkoutHrWithTrace(visible, store: store)
+        return reconcilingHr ? await reconcileWorkoutHrWithTrace(visible, store: store) : visible
+    }
+
+    /// Second phase of a `workoutRows(reconcilingHr: false)` read.
+    func reconcileWorkoutHr(_ rows: [WorkoutRow]) async -> [WorkoutRow] {
+        guard let store = await ensureStore() else { return rows }
+        return await reconcileWorkoutHrWithTrace(rows, store: store)
     }
 
     /// DISPLAY-ONLY: reconcile each workout's shown Avg/Max HR with the strap trace that actually drives
