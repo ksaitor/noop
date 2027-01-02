@@ -2209,6 +2209,7 @@ public enum SleepStager {
         var perWindowRates: [Double] = []
         var w = 0
         while w < nGrid {
+            AnalyticsWorkControl.checkpoint?()
             let wEnd = min(nGrid, w + windowSamples)
             // #977: a window straddling a splice is measuring a discontinuity, not a breath. Dropping it
             // costs one window; keeping it puts a fabricated interval into the median. All windows spliced
@@ -2269,6 +2270,7 @@ public enum SleepStager {
         var feats: [EpochFeatures] = []
         feats.reserveCapacity(n)
         for i in 0..<n {
+            AnalyticsWorkControl.checkpoint?()
             let lo = max(0, i - halfW)
             let hi = min(n, i + halfW + 1)
 

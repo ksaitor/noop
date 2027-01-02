@@ -7,6 +7,70 @@ final class BackfillPolicyTests: XCTestCase {
     private let fe = BackfillPolicy.eventFloorSeconds      // 90
     private let fp = BackfillPolicy.periodicFloorSeconds   // 900
 
+    // MARK: OffloadWatchdog / AlarmArmDeferral
+
+    func testSilentStartRepeatsTheRequestThenGivesUp() {
+        XCTAssertEqual(OffloadWatchdog.silenceSeconds(family: .whoop4, sawHistory: false), 15)
+        for sent in 0..<OffloadWatchdog.maxStartResends {
+            XCTAssertEqual(OffloadWatchdog.onSilence(family: .whoop4, sawHistory: false, resends: sent, linkReady: true),
+                           .resendRequest)
+        }
+        XCTAssertEqual(OffloadWatchdog.onSilence(family: .whoop4, sawHistory: false,
+                                                 resends: OffloadWatchdog.maxStartResends, linkReady: true), .endSession)
+    }
+
+    func testSilenceMidDrainKeepsTheLongWaitAndNeverRepeats() {
+        XCTAssertEqual(OffloadWatchdog.silenceSeconds(family: .whoop4, sawHistory: true), 60)
+        XCTAssertEqual(OffloadWatchdog.onSilence(family: .whoop4, sawHistory: true, resends: 0, linkReady: true), .endSession)
+    }
+
+    func testSilentStartOnADeadLinkEndsTheSession() {
+        XCTAssertEqual(OffloadWatchdog.onSilence(family: .whoop4, sawHistory: false, resends: 0, linkReady: false), .endSession)
+    }
+
+    func testWhoop5KeepsItsSingleRequest() {
+        XCTAssertEqual(OffloadWatchdog.silenceSeconds(family: .whoop5, sawHistory: false), 60)
+        XCTAssertEqual(OffloadWatchdog.onSilence(family: .whoop5, sawHistory: false, resends: 0, linkReady: true), .endSession)
+    }
+
+    /// Unprompted traffic must not pass for a served request, or a silent start would wait the long timeout.
+    func testOnlyHistoryAndMetadataProveServing() {
+        func frame(_ type: UInt8, at index: Int) -> [UInt8] {
+            var f = [UInt8](repeating: 0, count: 16); f[index] = type; return f
+        }
+        for type: UInt8 in [47, 49, 56] {
+            XCTAssertTrue(OffloadWatchdog.provesServing(frame(type, at: 4), family: .whoop4))
+            XCTAssertTrue(OffloadWatchdog.provesServing(frame(type, at: 8), family: .whoop5))
+        }
+        for type: UInt8 in [40, 43, 48, 50] {
+            XCTAssertFalse(OffloadWatchdog.provesServing(frame(type, at: 4), family: .whoop4))
+        }
+        XCTAssertFalse(OffloadWatchdog.provesServing([0xAA, 0, 0, 0], family: .whoop4))
+    }
+
+    /// EVENT and console frames arrive unprompted; before serving starts they must not postpone the resend.
+    func testUnpromptedFramesDoNotRestartTheClockBeforeServing() {
+        func frame(_ type: UInt8, at index: Int) -> [UInt8] {
+            var f = [UInt8](repeating: 0, count: 16); f[index] = type; return f
+        }
+        for type: UInt8 in [48, 50] {
+            XCTAssertFalse(OffloadWatchdog.restartsClock(frame(type, at: 4), family: .whoop4, sawHistory: false))
+            XCTAssertTrue(OffloadWatchdog.restartsClock(frame(type, at: 4), family: .whoop4, sawHistory: true))
+            XCTAssertTrue(OffloadWatchdog.restartsClock(frame(type, at: 8), family: .whoop5, sawHistory: false))
+        }
+        for type: UInt8 in [47, 49, 56] {
+            XCTAssertTrue(OffloadWatchdog.restartsClock(frame(type, at: 4), family: .whoop4, sawHistory: false))
+        }
+    }
+
+    func testAlarmArmIsHeldOnlyDuringASyncAndNeverWhenImminent() {
+        XCTAssertTrue(AlarmArmDeferral.shouldHold(backfilling: true, secondsUntilAlarm: 8 * 3600))
+        XCTAssertFalse(AlarmArmDeferral.shouldHold(backfilling: false, secondsUntilAlarm: 8 * 3600))
+        XCTAssertFalse(AlarmArmDeferral.shouldHold(backfilling: true, secondsUntilAlarm: 600))
+        // The longest hold must still land before the closest alarm it can be applied to.
+        XCTAssertLessThan(TimeInterval(AlarmArmDeferral.maxHoldSeconds), AlarmArmDeferral.imminentSeconds)
+    }
+
     func testFirstSyncAlwaysRuns() {
         XCTAssertTrue(BackfillPolicy.shouldRun(trigger: .periodic, now: 1000, lastBackfillAt: nil))
         XCTAssertTrue(BackfillPolicy.shouldRun(trigger: .strap, now: 1000, lastBackfillAt: nil))

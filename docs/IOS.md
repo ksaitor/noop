@@ -124,6 +124,12 @@ Prefer to build it yourself (which also grants HealthKit/widgets under your own 
 [PR #42](../../../pull/42) port onto current `main` is summarised in **"Lessons from the fold-in"**
 below.
 
+The **NOOPiOS** Run action uses **Release** so normal on-device use runs optimized sleep analytics.
+An unoptimized build can spend much longer recalculating history and outlive iOS background budgets.
+For debugging, choose **Product → Scheme → Edit Scheme → Run → Build Configuration → Debug**;
+switch back to Release for daily use. Reinstall over the existing app with the same bundle ID and
+signing team to retain its local data.
+
 > 🛠️ **Signing it under your own Apple ID** (thanks @gingerbeardman for the original recipe). Apple
 > requires a bundle id and app group unique to *your* developer account — otherwise the build collides
 > with any other NOOP install already on your device (an AltStore/SideStore sideload, or someone
@@ -133,8 +139,10 @@ below.
 >    `xcodegen generate`. This one gitignored file drives **every** target's bundle id *and* the shared
 >    App Group together (`$(BUNDLE_ID_PREFIX).noop`, `group.$(BUNDLE_ID_PREFIX).noop.staging`) — nothing
 >    hard-coded in Swift, nothing else to edit, and it survives future regenerates.
-> 2. In Xcode, **select your Team** (Signing & Capabilities) for the `NOOPiOS` **and** `NOOPiOSWidgets`
->    targets — the one step Apple still requires you to do by hand.
+> 2. Set `DEVELOPMENT_TEAM = YOUR_TEAM_ID` in the same `Config/BundleIdSecrets.xcconfig` file,
+>    then re-run `xcodegen generate`. Use the Team ID for the account selected in Xcode. This applies
+>    to the app, widgets, watch, and complications in both Debug and Release, and survives project
+>    regeneration and pulls. Selecting a team only in the generated Xcode project is temporary.
 >
 > Skip step 1 and the build still works under the default `com.noopapp` identifiers — fine if this is
 > the only NOOP install on your device.

@@ -8,6 +8,26 @@ import XCTest
 /// a night reuses it. Mirrors the Kotlin `SleepStagerRespDftTableTest`.
 final class SleepStagerRespDFTTableTests: XCTestCase {
 
+    func testSchedulingCheckpointDoesNotChangeRespiratoryFeaturesOrLeakScope() {
+        let calls = DFTCheckpointCounter()
+        var rng = SplitMixForDFTTest(seed: 0xFACE)
+        var referenceTable: [Int: SleepStagerV2.RespDFT] = [:]
+        var pacedTable: [Int: SleepStagerV2.RespDFT] = [:]
+        XCTAssertNil(AnalyticsWorkControl.checkpoint)
+        for span in [0, 5, 30, 120, 210] {
+            for density in [20, 70, 100] {
+                let beats = windowForTest(&rng, span: span, density: density)
+                let reference = SleepStagerV2.respRegularity(beats, dft: &referenceTable)
+                let paced = AnalyticsWorkControl.$checkpoint.withValue({ calls.increment() }) {
+                    SleepStagerV2.respRegularity(beats, dft: &pacedTable)
+                }
+                XCTAssertEqual(paced?.bitPattern, reference?.bitPattern)
+                XCTAssertNil(AnalyticsWorkControl.checkpoint)
+            }
+        }
+        XCTAssertEqual(calls.value, 15, "Even empty windows must give the host a scheduling checkpoint")
+    }
+
     /// The function before the table, verbatim.
     private func respRegularityBeforeTable(_ beats: [(Double, Double)]) -> Double? {
         if beats.count < 12 { return nil }
@@ -88,6 +108,21 @@ final class SleepStagerRespDFTTableTests: XCTestCase {
             let fromCold = SleepStagerV2.respRegularity(beats, dft: &cold)
             XCTAssertEqual(fromWarm?.bitPattern, fromCold?.bitPattern)
         }
+    }
+}
+
+private final class DFTCheckpointCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+    }
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
     }
 }
 

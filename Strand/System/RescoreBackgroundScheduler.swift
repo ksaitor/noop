@@ -1,8 +1,116 @@
 import Foundation
+import StrandAnalytics
 #if os(iOS)
 import BackgroundTasks
 import UIKit
 #endif
+
+/// Paces synchronous analytics inside a night, where a between-days pause cannot help.
+/// Only the lifecycle flag crosses threads; timing state belongs to one sequential calculation.
+final class RescoreWorkPacer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var background: Bool
+    private var wasBackground: Bool
+    private let cpuTime: () -> Double
+    private let now: () -> Double
+    private let sleep: (Double) -> Void
+    private var cpuMark: Double
+    private var wallMark: Double
+    private var nextCheck: Double
+    private var observers: [NSObjectProtocol] = []
+
+    init(background: Bool,
+         cpuTime: @escaping () -> Double = {
+             RescoreBackgroundScheduler.processCPUSeconds() ?? ProcessInfo.processInfo.systemUptime
+         },
+         now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
+         sleep: @escaping (Double) -> Void = { Thread.sleep(forTimeInterval: $0) }) {
+        self.background = background
+        wasBackground = background
+        self.cpuTime = cpuTime
+        self.now = now
+        self.sleep = sleep
+        cpuMark = cpuTime()
+        wallMark = now()
+        nextCheck = wallMark
+    }
+
+    deinit {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    func setBackground(_ value: Bool) {
+        lock.lock()
+        background = value
+        lock.unlock()
+    }
+
+    private var isBackground: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return background
+    }
+
+    @MainActor
+    static func trackingApplication() -> RescoreWorkPacer {
+        let pacer = RescoreWorkPacer(background: RescoreBackgroundScheduler.isBackgrounded)
+        #if os(iOS)
+        pacer.observers = [
+            NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification,
+                                                   object: nil, queue: .main) { [weak pacer] _ in
+                pacer?.setBackground(true)
+            },
+            NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                                   object: nil, queue: .main) { [weak pacer] _ in
+                pacer?.setBackground(false)
+            },
+        ]
+        #endif
+        return pacer
+    }
+
+    func checkpoint() {
+        let wall = now()
+        guard wall >= nextCheck else { return }
+        nextCheck = wall + 0.1
+        let cpu = cpuTime()
+        let background = isBackground
+        if !background || background != wasBackground {
+            wasBackground = background
+            cpuMark = cpu
+            wallMark = wall
+            return
+        }
+        let used = max(0, cpu - cpuMark)
+        guard used >= 1 else { return }
+        // Aim for at most half a core, counting the rest of the process too. Time suspended or
+        // waiting for storage already counts as rest. This is pacing, not an iOS execution grant.
+        let rest = min(30, max(0, 2 * used - (wall - wallMark)))
+        let deadline = wall + rest
+        while isBackground {
+            let remaining = deadline - now()
+            guard remaining > 0 else { break }
+            sleep(min(0.1, remaining))
+        }
+        cpuMark = cpuTime()
+        wallMark = now()
+        nextCheck = wallMark + 0.1
+    }
+
+    /// The sleep is confined to a Dispatch worker, never the main actor or Swift's cooperative pool.
+    /// Callers await completion before reusing the pacer or the calculation's captured buffers.
+    func perform<T>(_ work: @escaping () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let result = AnalyticsWorkControl.$checkpoint.withValue({ self.checkpoint() }) {
+                    self.checkpoint()
+                    return work()
+                }
+                continuation.resume(returning: result)
+            }
+        }
+    }
+}
 
 /// Runs a backgrounded re-score somewhere it can actually finish, and records honestly when one did not.
 ///

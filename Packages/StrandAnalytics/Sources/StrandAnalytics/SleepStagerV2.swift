@@ -336,6 +336,7 @@ public enum SleepStagerV2 {
         let firstE = ((start + 29) / 30) * 30
         var e = firstE
         while e < end {
+            AnalyticsWorkControl.checkpoint?()
             var hrs: [Double] = []
             var gseq: [(Double, Double, Double)] = []
             for s in e..<(e + 30) {
@@ -434,6 +435,7 @@ public enum SleepStagerV2 {
     /// `dft` holds the twiddle factors per grid length (`RespDFT`), filled on first use; the caller keeps
     /// one for a night. Kotlin twin: `SleepStagerV2.respRegularity`.
     static func respRegularity(_ beats: [(Double, Double)], dft: inout [Int: RespDFT]) -> Double? {
+        AnalyticsWorkControl.checkpoint?()
         if beats.count < 12 { return nil }
         let t0 = beats.first!.0, tN = beats.last!.0
         if tN <= t0 { return nil }

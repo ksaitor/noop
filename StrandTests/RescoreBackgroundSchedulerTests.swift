@@ -1,5 +1,86 @@
 import XCTest
+import StrandAnalytics
 @testable import Strand
+
+final class RescoreWorkPacerTests: XCTestCase {
+    private final class Clock {
+        var wall = 0.0
+        var cpu = 0.0
+        var slept = 0.0
+        var onSleep: (() -> Void)?
+        func pacer(background: Bool) -> RescoreWorkPacer {
+            RescoreWorkPacer(background: background, cpuTime: { self.cpu }, now: { self.wall },
+                            sleep: { seconds in
+                self.wall += seconds
+                self.slept += seconds
+                self.onSleep?()
+            })
+        }
+    }
+
+    func testRestsInsideOneLongCalculationBeforeADayCompletes() {
+        let clock = Clock()
+        let pacer = clock.pacer(background: true)
+        for _ in 0..<60 {
+            clock.cpu += 1
+            clock.wall += 1
+            pacer.checkpoint()
+        }
+        XCTAssertEqual(clock.slept, 60, accuracy: 0.001)
+        XCTAssertEqual(clock.cpu / clock.wall, 0.5, accuracy: 0.001)
+    }
+
+    func testForegroundWorkIsNotChargedToBackgroundBudget() {
+        let clock = Clock()
+        let pacer = clock.pacer(background: false)
+        clock.cpu = 60
+        clock.wall = 60
+        pacer.checkpoint()
+        XCTAssertEqual(clock.slept, 0)
+        pacer.setBackground(true)
+        clock.wall += 0.2
+        pacer.checkpoint()
+        XCTAssertEqual(clock.slept, 0)
+        clock.cpu += 1
+        clock.wall += 1
+        pacer.checkpoint()
+        XCTAssertEqual(clock.slept, 1, accuracy: 0.001)
+    }
+
+    func testSuspensionAlreadyCountsAsRest() {
+        let clock = Clock()
+        let pacer = clock.pacer(background: true)
+        clock.cpu = 2
+        clock.wall = 300
+        pacer.checkpoint()
+        XCTAssertEqual(clock.slept, 0)
+    }
+
+    func testReturningToForegroundInterruptsARest() {
+        let clock = Clock()
+        let pacer = clock.pacer(background: true)
+        clock.onSleep = { [weak pacer] in pacer?.setBackground(false) }
+        clock.cpu = 5
+        clock.wall = 5
+        pacer.checkpoint()
+        XCTAssertEqual(clock.slept, 0.1, accuracy: 0.001)
+    }
+
+    func testWorkerInstallsCheckpointWithoutBlockingMainThreadOrLeakingIt() async {
+        let clock = Clock()
+        let pacer = clock.pacer(background: true)
+        let result = await pacer.perform {
+            XCTAssertFalse(Thread.isMainThread)
+            clock.cpu = 1
+            clock.wall = 1
+            AnalyticsWorkControl.checkpoint?()
+            return 42
+        }
+        XCTAssertEqual(result, 42)
+        XCTAssertEqual(clock.slept, 1, accuracy: 0.001)
+        XCTAssertNil(AnalyticsWorkControl.checkpoint)
+    }
+}
 
 /// #1538: the bookkeeping that makes a deferred re-score actually happen.
 ///

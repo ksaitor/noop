@@ -1,5 +1,12 @@
 import Foundation
 
+/// Optional host scheduling hook for long synchronous analytics. Scoped to one calculation;
+/// it never changes inputs, results, or cache keys. Apple uses it to pace work inside a night
+/// under iOS background CPU limits. Other hosts, including Android, keep their own scheduling.
+public enum AnalyticsWorkControl {
+    @TaskLocal public static var checkpoint: (@Sendable () -> Void)?
+}
+
 // AnalyticsMemo.swift — a tiny, bounded, thread-safe compute cache for the array-heavy analytics
 // entry points (v7.0.2 perf hardening, iOS/macOS twin of the Android A1 pass).
 //

@@ -728,7 +728,10 @@ written `.withResponse`. A BLE write confirmation is not itself proof of physica
 
 ## Watchdog & liveness
 
-- **Idle watchdog** (`backfillIdleTimeoutSeconds = 60`): Swift re-arms it for offload
+- **Start watchdog** (Swift, WHOOP 4.0; `OffloadWatchdog`): if no type-47/49/56 frame follows
+  `SEND_HISTORICAL_DATA` within 15 s, the request is repeated, at most twice, before the session ends.
+  EVENT and console frames do not extend that wait.
+- **Idle watchdog** (`OffloadWatchdog.idleSeconds = 60`): Swift re-arms it for offload
   types 47/48/49/50/56. Android uses the same list and, for WHOOP 5/MG, also type
   52. Both exclude the live type-43 flood. If the strap goes silent, the session
   exits and resumes next time via the durable cursor.

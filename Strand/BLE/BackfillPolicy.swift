@@ -1,4 +1,5 @@
 import Foundation
+import WhoopProtocol
 
 /// What prompted a sync attempt. Mirrors WHOOP (15-min periodic floor + event-triggered "process now"
 /// syncs + the strap's own prompt events + manual), adapted to iOS.
@@ -13,6 +14,58 @@ enum BackfillTrigger {
                        // bypasses the floor — the whole point is to NOT wait the 15-min periodic floor —
                        // but it's separately bounded by BLEManager's consecutive-cap + trim spin-detector,
                        // so it can't loop forever the way an un-floored periodic could.
+}
+
+/// How long an offload may stay silent, and what to do then. Pure, so the rules are unit-tested without a
+/// CoreBluetooth seam; `BLEManager` owns the timer.
+enum OffloadWatchdog {
+    enum Action: Equatable { case resendRequest, endSession }
+
+    /// Silence allowed once history is flowing. Generous: chunks can arrive in bursts with lulls between.
+    static let idleSeconds = 60
+    /// Silence allowed before the FIRST history frame on a WHOOP 4.0. Field logs show the strap answering
+    /// SEND_HISTORICAL_DATA with PENDING and then never streaming, while an immediate second request on the
+    /// same link drained normally. Served requests acked their first chunk within 14 s at the slowest.
+    static let startSeconds = 15
+    static let maxStartResends = 2
+
+    /// The 4.0 only: a 5/MG that serves no history is a known state with its own backoff (#580), and
+    /// repeating the request to it would only add radio time.
+    static func silenceSeconds(family: DeviceFamily, sawHistory: Bool) -> Int {
+        family == .whoop4 && !sawHistory ? startSeconds : idleSeconds
+    }
+
+    static func onSilence(family: DeviceFamily, sawHistory: Bool, resends: Int, linkReady: Bool) -> Action {
+        family == .whoop4 && !sawHistory && linkReady && resends < maxStartResends
+            ? .resendRequest : .endSession
+    }
+
+    /// Whether a frame restarts the silence clock. Until a 4.0 starts serving, only history does: an EVENT or
+    /// console line would otherwise keep postponing the repeated request.
+    static func restartsClock(_ frame: [UInt8], family: DeviceFamily, sawHistory: Bool) -> Bool {
+        family != .whoop4 || sawHistory || provesServing(frame, family: family)
+    }
+
+    /// Whether a frame proves the strap is serving this request: HISTORICAL_DATA or METADATA. EVENT and
+    /// CONSOLE_LOGS do not, because the strap sends both unprompted.
+    static func provesServing(_ frame: [UInt8], family: DeviceFamily) -> Bool {
+        let typeIndex = family == .whoop5 ? 8 : 4
+        guard frame.count > typeIndex else { return false }
+        return [47, 49, 56].contains(frame[typeIndex])
+    }
+}
+
+/// Whether to hold a WHOOP 4.0 alarm arm until the running offload ends. The arm is a burst of four commands
+/// led by two SET_CLOCKs, and a field log shows a transfer stopping dead as that burst landed inside it.
+enum AlarmArmDeferral {
+    /// Longest an arm is held, whatever the offload is doing.
+    static let maxHoldSeconds = 300
+    /// An alarm this close is armed at once: waking the user outranks the sync.
+    static let imminentSeconds: TimeInterval = 900
+
+    static func shouldHold(backfilling: Bool, secondsUntilAlarm: TimeInterval) -> Bool {
+        backfilling && secondsUntilAlarm > imminentSeconds
+    }
 }
 
 /// Pure rate-limiter for historical-offload kicks. No BLE/store deps. Floors match WHOOP

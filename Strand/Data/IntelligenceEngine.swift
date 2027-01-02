@@ -1123,6 +1123,7 @@ final class IntelligenceEngine: ObservableObject {
             dayCacheConfigDropped = true
         }
         let inDayScanCache = dayScanCache
+        let workPacer = RescoreWorkPacer.trackingApplication()
 
         let (scanned, skippedDayLines, updatedDayScanCache):
             ([DayScan], [String], [String: (key: String, scan: DayScan)]) = await Task.detached(priority: .utility) {
@@ -1188,9 +1189,10 @@ final class IntelligenceEngine: ObservableObject {
                 try? await store.rrIntervals(deviceId: o, from: f, to: t, limit: StreamReadCap.rr,
                                             unlabelledAliasOfWhoop5: activeWhoop5RR && o == Repository.whoopSource)
             }
-            var paceMark = DispatchTime.now().uptimeNanoseconds
             for offset in 0..<maxDays {
-                if offset > 0 { await RescoreBackgroundScheduler.paceIfBackgrounded(since: &paceMark) }
+                // The same CPU budget between days as inside one, so time already spent resting inside a
+                // night is not charged again as work.
+                if offset > 0 { await workPacer.perform {} }
                 let dayStart = nowLocalMidnight - offset * 86_400
                 let day = AnalyticsEngine.dayString(dayStart, offsetSec: tzOffset)
                 // #2517: the day window is a fixed 86,400 seconds and a transition day is not, so the
@@ -1452,9 +1454,8 @@ final class IntelligenceEngine: ObservableObject {
                 // gravity + step density, so flipping it on is a no-op for any night too sparse to trust.
                 let useMotionAwareWake = PuffinExperiment.motionAwareWakeEnabled
 
-                // Already OFF the main actor , score directly (the prior nested `Task.detached` here only
-                // existed to hop off the main actor; the whole loop now runs off it, so the score is computed
-                // inline with the identical inputs and identical result).
+                // The scoring worker below can pause inside a night while iOS has the app backgrounded.
+                // These trace buffers are read again only after that worker has finished.
                 // Sleep & Rest test mode (E5): a per-day collector for the gate trace + Rest sub-score line,
                 // built ONLY when the mode is active. nil otherwise = analyzeDay's byte-identical default path.
                 var sleepTrace: [String] = []
@@ -1520,7 +1521,8 @@ final class IntelligenceEngine: ObservableObject {
                 // the same reason `hrvDiag` is carried on the scan and replayed below. A local buffer
                 // crosses no actor.
                 var strainDiagLines: [String] = []
-                let res = AnalyticsEngine.analyzeDay(day: day,
+                let res = await workPacer.perform {
+                    AnalyticsEngine.analyzeDay(day: day,
                                                      strainDiag: { strainDiagLines.append($0) },
                                                      hr: hr, rr: rr, resp: resp,
                                                      vendorResp: vendorResp, gravity: grav,
@@ -1554,6 +1556,7 @@ final class IntelligenceEngine: ObservableObject {
                                                      hrvWindowDetail: dayStart == nowLocalMidnight,
                                                      deepHrvWindow: deepHrvWindow,
                                                      effortMethod: effortMethodGlobal)
+                }
                 dayScoreSeconds += Date().timeIntervalSince(tScore0)
                 // #195: whole-night HRV cleaning-pipeline summary for the always-on strap log, so a "reads ~2x
                 // too high" report is triageable without the HRV test mode: RMSSD vs SDNN (rmssd >> sdnn =

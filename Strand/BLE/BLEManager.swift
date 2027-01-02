@@ -607,6 +607,13 @@ public final class BLEManager: NSObject, ObservableObject {
     private var strapNewestTs: Int?
     /// Fires if the strap goes silent mid-offload; re-armed on every frame during backfill.
     private var backfillTimeout: DispatchWorkItem?
+    /// Whether the strap has started serving the current offload, and how often its request was repeated
+    /// because it had not. Both reset per session. See `OffloadWatchdog`.
+    private var offloadSawHistory = false
+    private var offloadStartResends = 0
+    /// A WHOOP 4.0 alarm arm held back so it does not land inside a running offload (`AlarmArmDeferral`).
+    private var heldAlarmArm: Date?
+    private var heldAlarmBackstop: DispatchWorkItem?
     /// Periodic re-trigger of the type-47 historical offload. This is the PRIMARY continuous metric
     /// source (mirrors how WHOOP syncs): the strap's 14-day biometric store is re-offloaded every
     /// `backfillIntervalSeconds` while connected+bonded, rather than once per connect. Started on
@@ -2536,6 +2543,13 @@ public final class BLEManager: NSObject, ObservableObject {
     /// flag, kick the strap with sendHistoricalData, and arm the idle timeout.
     @discardableResult
     private func beginBackfill() -> Bool {
+        // `state.connected` can outlive the link: a Bluetooth power-off delivers no disconnect callback. The
+        // request would be dropped by `send`, and the session it opened would hold off the reconnect's own
+        // sync until the watchdog expired.
+        guard commandChannelReady else {
+            log("Backfill: deferred — the strap's command channel is not ready")
+            return false
+        }
         // #1598: this whole block is WHOOP 4.0 ONLY. A 5/MG has no GET_CLOCK correlation to chase —
         // identity is its correct decode — and deriving one from the Data Range would misdate its
         // history. See BackfillContinuation.derivesClockCorrelation for why.
@@ -2596,6 +2610,8 @@ public final class BLEManager: NSObject, ObservableObject {
         state.r22FlagsAccepted = 0
         state.deepPacketsThisSession = 0
         historicalAckLogCounter = 0
+        offloadSawHistory = false
+        offloadStartResends = 0
         // Payload MUST be [0x00], NOT empty: verified on-device that this strap serves type-47 only with
         // [0x00] (empty → 0 frames on a clean stable link with ~2k records pending); the Mac ground-truth
         // offload (re/sync_openwhoop.py, re/diagnose_biometrics.py) uses [0x00] too. Plain offload — the
@@ -2610,6 +2626,13 @@ public final class BLEManager: NSObject, ObservableObject {
     /// synchronously (delegate order) and drained sequentially in small slices, so START /
     /// data / END chunk assembly is never reordered while the UI still gets time to paint.
     private func routeBackfillFrame(_ frame: [UInt8]) {
+        let family = selectedModel.deviceFamily
+        if !offloadSawHistory, OffloadWatchdog.provesServing(frame, family: family) {
+            offloadSawHistory = true
+        }
+        if OffloadWatchdog.restartsClock(frame, family: family, sawHistory: offloadSawHistory) {
+            armBackfillTimeout()
+        }
         backfillFrameQueue.append(frame)
         guard !backfillDraining else { return }
         backfillDraining = true
@@ -2668,16 +2691,40 @@ public final class BLEManager: NSObject, ObservableObject {
     /// off). Timeout is generous (60 s, not 20 s): the unstoppable ~2/s type-43 raw flood eats BLE
     /// airtime, so genuine offload frames can arrive in bursts with multi-second lulls between chunks
     /// — a short watchdog cut sessions short mid-drain. Longer = more records drained per session.
-    static let backfillIdleTimeoutSeconds = 60
+    /// Before the first history frame a WHOOP 4.0 gets less time and a repeated request (`OffloadWatchdog`).
+    ///
+    /// Timed on the WALL clock: the default clock stops while the phone sleeps, so a backgrounded session
+    /// could hold "60 s" for many minutes and keep every other sync out.
     private func armBackfillTimeout() {
-        backfillTimeout?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.backfiller?.timeoutFired()
-            self.exitBackfilling(reason: "timeout")
+        scheduleBackfillTimeout(
+            after: OffloadWatchdog.silenceSeconds(family: selectedModel.deviceFamily, sawHistory: offloadSawHistory)
+        ) { [weak self] in
+            // On a wake the expired timer can run ahead of frames already queued behind it. Give those one
+            // second to land; any of them re-arms the watchdog and cancels this.
+            self?.scheduleBackfillTimeout(after: 1) { [weak self] in self?.backfillWentSilent() }
         }
+    }
+
+    private func scheduleBackfillTimeout(after seconds: Int, _ body: @escaping () -> Void) {
+        backfillTimeout?.cancel()
+        let item = DispatchWorkItem(block: body)
         backfillTimeout = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(BLEManager.backfillIdleTimeoutSeconds), execute: item)
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + .seconds(seconds), execute: item)
+    }
+
+    private func backfillWentSilent() {
+        guard backfilling else { return }
+        switch OffloadWatchdog.onSilence(family: selectedModel.deviceFamily, sawHistory: offloadSawHistory,
+                                         resends: offloadStartResends, linkReady: commandChannelReady) {
+        case .resendRequest:
+            offloadStartResends += 1
+            log("Backfill: no history \(OffloadWatchdog.startSeconds)s after the request — asking again (\(offloadStartResends)/\(OffloadWatchdog.maxStartResends))")
+            send(.sendHistoricalData, payload: [0x00], writeType: .withResponse)
+            armBackfillTimeout()
+        case .endSession:
+            backfiller?.timeoutFired()
+            exitBackfilling(reason: "timeout")
+        }
     }
 
     /// Tear down the backfill session. Does NOT auto-start live HR: the periodic type-47 backfill
@@ -3027,6 +3074,13 @@ public final class BLEManager: NSObject, ObservableObject {
             // re-offload (0 new rows) stops instead of spinning on already-synced data.
             maybeAutoContinueBackfill(trimAdvanced: trimAdvanced,
                                       persistedSensorRows: persistedSensorRows)
+        }
+        // After the auto-continue decision above has had time to start the next pass, which keeps the arm held.
+        if heldAlarmArm != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
+                guard let self, !self.backfilling else { return }
+                self.releaseHeldAlarmArm()
+            }
         }
     }
 
@@ -5473,7 +5527,10 @@ public final class BLEManager: NSObject, ObservableObject {
     /// HAPTICS_FIRED (60), dismissed by DOUBLE_TAP (#864, 2026-08-25, WS50_r00 FW 50.41.1.0). A second
     /// wake was reported on a 5.0 with no log and no firmware recorded (#2464). Neither has been shown
     /// to repeat, so do not promise a wake.
-    func armStrapAlarm(at date: Date) {
+    ///
+    /// A WHOOP 4.0 arm requested during an offload is held until it ends, unless `ignoringOffload`; see
+    /// `AlarmArmDeferral`.
+    func armStrapAlarm(at date: Date, ignoringOffload: Bool = false) {
         // Log the wake time in the user's LOCAL zone. `Date` prints in UTC by default, so an alarm
         // for (say) 07:00 in New York logged as "11:00:00 +0000" reads like a timezone bug — but it
         // isn't: SET_ALARM_TIME carries the absolute instant of the chosen local time, and the strap
@@ -5501,6 +5558,13 @@ public final class BLEManager: NSObject, ObservableObject {
                 : "Alarm: queued 5/MG rev4 for \(localFmt.string(from: date)) — strap not connected; will send on next connect")
             return
         }
+        if !ignoringOffload, AlarmArmDeferral.shouldHold(backfilling: backfilling,
+                                                         secondsUntilAlarm: date.timeIntervalSinceNow) {
+            holdAlarmArm(date)
+            log("Alarm: arm for \(localFmt.string(from: date)) held until the history sync ends")
+            return
+        }
+        dropHeldAlarmArm()   // this arm supersedes any held one
         // Clamp rather than trap: an out-of-range alarm date (pre-1970 / post-2106) must not crash.
         let epochSec = UInt32(clamping: Int64(date.timeIntervalSince1970))
         sendSetClockBothForms()
@@ -5520,6 +5584,27 @@ public final class BLEManager: NSObject, ObservableObject {
         // Log-only: FrameRouter parses the cmd-67 COMMAND_RESPONSE defensively and NEVER gates behaviour
         // on it (the 4.0 response layout is undocumented; unparseable replies log raw hex).
         send(.getAlarmTime, payload: [0x01])
+    }
+
+    /// Keep the latest requested arm. The first hold starts the backstop, so repeated requests cannot push
+    /// it out.
+    private func holdAlarmArm(_ date: Date) {
+        heldAlarmArm = date
+        guard heldAlarmBackstop == nil else { return }
+        let item = DispatchWorkItem { [weak self] in self?.releaseHeldAlarmArm() }
+        heldAlarmBackstop = item
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + .seconds(AlarmArmDeferral.maxHoldSeconds), execute: item)
+    }
+
+    private func releaseHeldAlarmArm() {
+        guard let date = heldAlarmArm else { return }
+        armStrapAlarm(at: date, ignoringOffload: true)
+    }
+
+    private func dropHeldAlarmArm() {
+        heldAlarmArm = nil
+        heldAlarmBackstop?.cancel()
+        heldAlarmBackstop = nil
     }
 
     /// #34: persist the last alarm arm for the debug export's Alarm block (sent epoch + when + whether the
@@ -5551,6 +5636,7 @@ public final class BLEManager: NSObject, ObservableObject {
 
     /// Disarm the currently-armed firmware alarm.
     func disableStrapAlarm() {
+        dropHeldAlarmArm()
         // #34: clear the "strap keeps rejecting the alarm" streak/warning — it's about an ACTIVE arm being
         // refused, and there's nothing armed to refuse once disarmed.
         UserDefaults.standard.set(0, forKey: "alarm.rejectStreak")
@@ -6345,6 +6431,7 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
         // Reset backfill state so the next connect starts a fresh offload (incl. the syncing pill —
         // a dropped link mid-offload must not leave "Syncing strap history…" stuck on, #77).
         backfillStarted = false
+        dropHeldAlarmArm()   // the next connect's settle hook arms again
         // #364: the auto-continue streak + spin-detector are per-connection — a fresh connection earns a
         // fresh budget of back-to-back re-kicks and starts its trim-advance comparison from scratch.
         consecutiveAutoContinues = 0
@@ -7424,7 +7511,6 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
                     // is a permanent loss. The verdict is formed once here, from the verifier, and
                     // handed to the counter — no parse on this path, which is why it was skipped.
                     router.noteOffloadFrameVerdict(verifyFrame(frame, family: .whoop4))
-                    armBackfillTimeout()
                     routeBackfillFrame(frame)
                     // …but a REAL-TIME physical gesture (double-tap / wrist) must still fire even mid-
                     // offload (#69). Gated on ts≈now so replayed historical EVENTs (old ts) are ignored.
@@ -7564,7 +7650,6 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
                         // the router counts rejections, so a frame that skips it would be invisible
                         // to the counter the hardware run is judged on. One verdict, no parse.
                         router.noteOffloadFrameVerdict(verifyFrame(frame, family: .whoop5))
-                        armBackfillTimeout()
                         routeBackfillFrame(frame)
                         // A real-time double-tap / wrist gesture still fires during a 5/MG offload (which
                         // runs for minutes, #69); the ts≈now gate rejects replayed historical EVENTs.
