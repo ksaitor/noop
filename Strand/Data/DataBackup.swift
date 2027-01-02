@@ -12,8 +12,8 @@ import ZIPFoundation
 /// Full-database EXPORT / IMPORT for device migration.
 ///
 /// NOOP keeps everything in one SQLite file (`<AppSupport>/OpenWhoop/whoop.sqlite`, plus the
-/// `-wal`/`-shm` WAL sidecars while the store is open). Export checkpoints the WAL (so the
-/// single file is whole), then wraps the SQLite in a ZIP written as `.noopbak`, alongside a
+/// `-wal`/`-shm` WAL sidecars while the store is open). Export takes a consistent SQLite snapshot,
+/// then wraps that closed snapshot in a ZIP written as `.noopbak`, alongside a
 /// small `settings.json` entry (#1000) carrying the whitelisted profile/display settings (see
 /// `BackupSettings`) so a restore also brings back weight/height/units, not just the rows.
 /// ZIP deflate typically cuts a 100 MB+ SQLite backup to 10–20 MB. The format is a standard
@@ -61,13 +61,11 @@ enum DataBackup {
 
     // MARK: - Export
 
-    /// Checkpoint the store and write the live database as a compressed `.noopbak` (single-entry
-    /// ZIP) to a user-chosen file.
+    /// Checkpoint the store, snapshot it, and write a compressed `.noopbak` to a user-chosen file.
     ///
     /// - Parameter checkpoint: invoked first to flush the WAL into the main file. Pass
-    ///   `repo.checkpointForBackup`. Must succeed — a failed checkpoint means committed pages still
-    ///   live in the WAL and would be silently absent from the ZIP; we fail loudly rather than ship
-    ///   a partial backup.
+    ///   `repo.checkpointForBackup`. The snapshot also reads committed WAL pages, including changes
+    ///   that arrive after this preliminary checkpoint.
     @MainActor
     static func runExport(checkpoint: @escaping () async -> Bool) async -> BackupResult {
         let dbPath: String
@@ -79,8 +77,7 @@ enum DataBackup {
             return .failure(String(localized: "There's no NOOP data to export yet. Import or record some first."))
         }
 
-        // Flush the WAL so the single .sqlite carries everything. Required for ZIP (no sidecar
-        // fallback in a single-file archive).
+        // Keep the existing checkpoint gate; the later SQLite snapshot also includes WAL commits.
         guard await checkpoint() else {
             return .failure(String(localized: "Couldn't safely export right now. Recent changes are still in the database's write-ahead log. Close any in-flight sync, then try again."))
         }
@@ -109,7 +106,7 @@ enum DataBackup {
             try await Task.detached(priority: .utility) {
                 try writeVerifiedBackupZip(dbURL: dbURL, to: dest, settingsJSON: currentSettingsJSON())
             }.value
-            return exportOutcome(dest, dbURL: dbURL)
+            return exportOutcome(dest)
         } catch {
             return .failure(String(localized: "Export failed: \(error.localizedDescription)"))
         }
@@ -128,7 +125,7 @@ enum DataBackup {
             return .failure(String(localized: "Export failed: \(error.localizedDescription)"))
         }
         guard let dest = await DocumentPicker.export(staged) else { return .cancelled }
-        return exportOutcome(dest, dbURL: dbURL)
+        return exportOutcome(dest)
         #endif
     }
 
@@ -160,22 +157,14 @@ enum DataBackup {
         }
     }
 
-    /// The production export path: verify, then archive. GRDB checkpoints the WAL first (the
-    /// callers' `checkpoint()` guard), so at this point the single file IS the whole store — run a
-    /// read-only `PRAGMA quick_check` over it BEFORE zipping (#1014). Archiving an already-corrupt
-    /// database writes a `.noopbak` that only fails the import-side integrity gate months later,
-    /// when the original data may be long gone; failing loudly NOW is the honest move. The read-only
-    /// probe sits safely beside the app's open GRDB pool (WAL allows concurrent readers).
-    /// `writeBackupForTesting` deliberately bypasses this so tests can build damaged containers.
     /// `.exported`, or `.exportedOversize` when the database is past the ceiling the restore path
-    /// enforces. Measured on the DATABASE, not the finished archive: the archive is `.deflate`d and the
-    /// cap the restore checks counts the DECOMPRESSED stream, so the zip's own size says nothing about
-    /// whether it can be read back. (#1807)
-    private static func exportOutcome(_ dest: URL, dbURL: URL) -> BackupResult {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: dbURL.path)
-        guard let bytes = (attrs?[.size] as? NSNumber)?.int64Value,
-              bytes > maxBackupSQLiteBytes else { return .exported(dest) }
-        return .exportedOversize(dest, bytes: bytes, limit: maxBackupSQLiteBytes)
+    /// enforces. Read the entry's uncompressed size, not the live database, which may have grown
+    /// since the snapshot. The compressed archive's own size cannot answer the restore-size question.
+    private static func exportOutcome(_ dest: URL) -> BackupResult {
+        guard let archive = try? Archive(url: dest, accessMode: .read),
+              let entry = archive.first(where: { $0.path == backupEntryName }),
+              entry.uncompressedSize > UInt64(maxBackupSQLiteBytes) else { return .exported(dest) }
+        return .exportedOversize(dest, bytes: Int64(clamping: entry.uncompressedSize), limit: maxBackupSQLiteBytes)
     }
 
     /// The smallest a real database entry can be: SQLite's own file header is exactly this long, so
@@ -222,11 +211,69 @@ enum DataBackup {
         verifyWrittenBackup(at: url) == .intact
     }
 
-    private static func writeVerifiedBackupZip(dbURL: URL, to dest: URL, settingsJSON: Data?) throws {
-        if let complaint = DatabaseIntegrity.quickCheckFailure(atPath: dbURL.path) {
+    /// Copy through SQLite, not FileManager: the live file can grow or be checkpointed while ZIP
+    /// compression is reading it. A completed WAL checkpoint is not a lock against later writes.
+    /// The destination must be a new scratch file; only this disposable copy is ever written here.
+    static func snapshotDatabase(from sourceURL: URL, to snapshotURL: URL) throws {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: snapshotURL.path) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        var complete = false
+        defer {
+            if !complete {
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    try? fm.removeItem(atPath: snapshotURL.path + suffix)
+                }
+            }
+        }
+        func failure(_ db: OpaquePointer?, _ code: Int32) -> NSError {
+            NSError(domain: "NOOP.BackupSnapshot", code: Int(code), userInfo: [
+                NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db)),
+            ])
+        }
+        var source: OpaquePointer?
+        let sourceCode = sqlite3_open_v2(sourceURL.path, &source, SQLITE_OPEN_READONLY, nil)
+        defer { sqlite3_close(source) }
+        guard sourceCode == SQLITE_OK else { throw failure(source, sourceCode) }
+        sqlite3_busy_timeout(source, 5_000)
+
+        var snapshot: OpaquePointer?
+        let snapshotCode = sqlite3_open_v2(snapshotURL.path, &snapshot,
+                                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+        defer { sqlite3_close(snapshot) }
+        guard snapshotCode == SQLITE_OK else { throw failure(snapshot, snapshotCode) }
+        sqlite3_busy_timeout(snapshot, 5_000)
+        guard let backup = sqlite3_backup_init(snapshot, "main", source, "main") else {
+            throw failure(snapshot, sqlite3_errcode(snapshot))
+        }
+        // A single step keeps the source read transaction for the whole copy. With WAL the app can
+        // keep writing, without restarting a multi-step backup each time sync appends another batch.
+        let stepCode = sqlite3_backup_step(backup, -1)
+        let stepFailure = stepCode == SQLITE_DONE ? nil : failure(snapshot, stepCode)
+        let finishCode = sqlite3_backup_finish(backup)
+        if let stepFailure { throw stepFailure }
+        guard finishCode == SQLITE_OK else { throw failure(snapshot, finishCode) }
+        // The archive contains one database file, so leave no required WAL sidecar on the copy.
+        let journalCode = sqlite3_exec(snapshot, "PRAGMA journal_mode=DELETE", nil, nil, nil)
+        guard journalCode == SQLITE_OK else { throw failure(snapshot, journalCode) }
+        complete = true
+    }
+
+    /// Validate and compress the same closed snapshot. The raw test writer deliberately bypasses
+    /// this boundary so import tests can still construct damaged containers.
+    static func writeVerifiedBackupZip(dbURL: URL, to dest: URL, settingsJSON: Data?) throws {
+        let snapshot = NoopScratch.file("backup-\(UUID().uuidString).sqlite")
+        defer {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                try? FileManager.default.removeItem(atPath: snapshot.path + suffix)
+            }
+        }
+        try snapshotDatabase(from: dbURL, to: snapshot)
+        if let complaint = DatabaseIntegrity.quickCheckFailure(atPath: snapshot.path) {
             throw ExportIntegrityFailure(complaint: complaint)
         }
-        try writeBackupZip(dbURL: dbURL, to: dest, settingsJSON: settingsJSON, manifestJSON: currentManifestJSON())
+        try writeBackupZip(dbURL: snapshot, to: dest, settingsJSON: settingsJSON, manifestJSON: currentManifestJSON())
         switch verifyWrittenBackup(at: dest) {
         case .intact:
             break
@@ -241,14 +288,7 @@ enum DataBackup {
         }
     }
 
-    /// Write the live SQLite at `dbURL` into a fresh deflate ZIP at `dest`: the DB under the canonical
-    /// entry name `noop-backup.sqlite`, plus (#1000) an optional second entry `settings.json` carrying
-    /// the whitelisted profile/display settings, so a restore brings back weight/height/units and not
-    /// just the rows. Entry names, entry ORDER (DB first — older importers stop at the first `.sqlite`
-    /// entry) and deflate compression match the Android exporter byte-for-byte at the container level,
-    /// so a `.noopbak` produced on either platform imports on the other. `settingsJSON == nil` writes
-    /// the legacy single-entry ZIP. Mirrors the `Archive` idiom in `WhoopCsvExporter`.
-    /// #1410: this build's provenance manifest (Bundle version/build + GRDB schema + export time) as JSON.
+    /// This build's provenance manifest, stored alongside the database and optional settings.
     private static func currentManifestJSON() -> Data {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "?"
@@ -259,6 +299,13 @@ enum DataBackup {
         return Data(json.utf8)
     }
 
+    /// Write a closed SQLite snapshot into a fresh deflate ZIP: the DB under the canonical
+    /// entry name `noop-backup.sqlite`, plus (#1000) an optional second entry `settings.json` carrying
+    /// the whitelisted profile/display settings, so a restore brings back weight/height/units and not
+    /// just the rows. Entry names, entry ORDER (DB first — older importers stop at the first `.sqlite`
+    /// entry) and deflate compression match the Android exporter byte-for-byte at the container level,
+    /// so a `.noopbak` produced on either platform imports on the other. `settingsJSON == nil` writes
+    /// the legacy single-entry ZIP. Mirrors the `Archive` idiom in `WhoopCsvExporter`.
     private static func writeBackupZip(dbURL: URL, to dest: URL, settingsJSON: Data?, manifestJSON: Data) throws {
         let archive = try Archive(url: dest, accessMode: .create)
         try archive.addEntry(with: backupEntryName, fileURL: dbURL, compressionMethod: .deflate)
@@ -299,8 +346,8 @@ enum DataBackup {
     }
 
     /// (Backup & Sync) Write a `.noopbak` to a SPECIFIC `dest` URL with NO save panel: the folder /
-    /// auto-backup path. Checkpoints the WAL (so the single `.sqlite` is whole) then writes the same
-    /// deflate ZIP via the same `writeBackupZip` the interactive export uses, so folder / auto backups
+    /// auto-backup path. Checkpoints, snapshots, then writes the same
+    /// deflate ZIP via the same `writeVerifiedBackupZip` the interactive export uses, so folder / auto backups
     /// are byte-identical to a manual export. The CALLER owns any security-scoped access to `dest`
     /// (start/stop around this call). Never presents UI, so it is safe off the main actor.
     static func writeBackup(checkpoint: @escaping () async -> Bool, to dest: URL) async -> BackupResult {
@@ -312,8 +359,7 @@ enum DataBackup {
         guard FileManager.default.fileExists(atPath: dbPath) else {
             return .failure(String(localized: "There's no NOOP data to export yet."))
         }
-        // Flush the WAL into the single file (same requirement as the interactive export: a single-file
-        // ZIP has no sidecar fallback, so committed pages still in the WAL would otherwise be absent).
+        // Preserve the preliminary checkpoint gate; the snapshot includes any later committed WAL rows.
         guard await checkpoint() else {
             return .failure(String(localized: "Couldn't safely back up right now. Recent changes are still in the write-ahead log."))
         }
@@ -321,7 +367,7 @@ enum DataBackup {
             let fm = FileManager.default
             if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
             try writeVerifiedBackupZip(dbURL: dbURL, to: dest, settingsJSON: currentSettingsJSON())
-            return exportOutcome(dest, dbURL: dbURL)
+            return exportOutcome(dest)
         } catch {
             return .failure(String(localized: "Backup failed: \(error.localizedDescription)"))
         }

@@ -62,6 +62,75 @@ final class BackupSyncRoundTripTests: XCTestCase {
 
     // MARK: - Settings round trip (#1000: restore brings back weight/height/settings)
 
+    func testSnapshotIncludesWALAndSurvivesLaterLiveWrites() throws {
+        let source = tmp.appendingPathComponent("source.sqlite")
+        try makeNoopDatabase(at: source, deviceRows: ["before"])
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(source.path, &writer), SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        try exec(writer, "PRAGMA journal_mode=WAL")
+        try exec(writer, "PRAGMA wal_autocheckpoint=0")
+        try exec(writer, "INSERT INTO device VALUES ('committed-in-wal')")
+
+        let snapshot = tmp.appendingPathComponent("snapshot.sqlite")
+        try DataBackup.snapshotDatabase(from: source, to: snapshot)
+        // Change both existing pages and the file size after the snapshot, as a live sync can do
+        // while ZIP compression is reading. No subsequent source write belongs in this snapshot.
+        try exec(writer, "DELETE FROM device")
+        try exec(writer, "INSERT INTO device VALUES ('later')")
+        try exec(writer, "CREATE TABLE growth (payload BLOB)")
+        try exec(writer, "INSERT INTO growth VALUES (zeroblob(1048576))")
+        try exec(writer, "PRAGMA wal_checkpoint(TRUNCATE)")
+
+        let standalone = tmp.appendingPathComponent("standalone.sqlite")
+        try FileManager.default.copyItem(at: snapshot, to: standalone)
+        XCTAssertEqual(try deviceRows(in: standalone), ["before", "committed-in-wal"],
+                       "The single snapshot file must contain committed WAL rows without sidecars")
+        XCTAssertEqual(try deviceRows(in: source), ["later"])
+        let backup = tmp.appendingPathComponent("snapshot.noopbak")
+        try DataBackup.writeVerifiedBackupZip(dbURL: snapshot, to: backup, settingsJSON: nil)
+        let restored = tmp.appendingPathComponent("restored.sqlite")
+        guard case .imported = DataBackup.restore(from: backup, toDatabaseAt: restored.path) else {
+            return XCTFail("The frozen snapshot must remain a restorable archive after live writes")
+        }
+        XCTAssertEqual(try deviceRows(in: restored), ["before", "committed-in-wal"])
+    }
+
+    func testProductionExportReadsCommittedWALWhileWriterIsOpen() throws {
+        let source = tmp.appendingPathComponent("source.sqlite")
+        try makeNoopDatabase(at: source, deviceRows: ["before"])
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(source.path, &writer), SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        try exec(writer, "PRAGMA journal_mode=WAL")
+        try exec(writer, "PRAGMA wal_autocheckpoint=0")
+        try exec(writer, "INSERT INTO device VALUES ('committed-in-wal')")
+        try exec(writer, "BEGIN IMMEDIATE")
+        try exec(writer, "INSERT INTO device VALUES ('uncommitted')")
+
+        let backup = tmp.appendingPathComponent("live.noopbak")
+        try DataBackup.writeVerifiedBackupZip(dbURL: source, to: backup, settingsJSON: nil)
+        try exec(writer, "COMMIT")
+        let restored = tmp.appendingPathComponent("restored.sqlite")
+        guard case .imported = DataBackup.restore(from: backup, toDatabaseAt: restored.path) else {
+            return XCTFail("Production export must restore with a WAL writer open")
+        }
+        XCTAssertEqual(try deviceRows(in: restored), ["before", "committed-in-wal"])
+        XCTAssertEqual(try deviceRows(in: source), ["before", "committed-in-wal", "uncommitted"])
+    }
+
+    func testSnapshotFailureRemovesPartialOutputAndPreservesSource() throws {
+        let source = tmp.appendingPathComponent("invalid.sqlite")
+        let bytes = Data("not a SQLite database".utf8)
+        try bytes.write(to: source)
+        let snapshot = tmp.appendingPathComponent("snapshot.sqlite")
+        XCTAssertThrowsError(try DataBackup.snapshotDatabase(from: source, to: snapshot))
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: snapshot.path + suffix))
+        }
+    }
+
     func testBackupWithSettingsRestoresSettingsAfterDbSwap() throws {
         let sourceDB = tmp.appendingPathComponent("source.sqlite")
         try makeNoopDatabase(at: sourceDB, deviceRows: ["my-whoop"])
