@@ -1627,20 +1627,13 @@ struct LiquidTodayView: View {
     // MARK: - Data
 
     private func load() async {
-        // #989: today's hydration total + goal. One metricSeries row + a UserDefaults read, same as classic
-        // TodayView.reloadHydration(). Cleared when the feature is off so the card can't show a stale total.
-        if hydrationEnabled {
-            hydrationTotalML = await repo.hydrationTotal(day: Repository.localDayKey(Date()))
-            hydrationGoalML = repo.hydrationGoalML(profileSex: profile.sex)
-        } else {
-            hydrationTotalML = nil
-            hydrationGoalML = nil
-        }
+        // Everything up to `cachedChargeDisplay` is pure over the published caches, so it runs BEFORE the
+        // first store read: on a cold launch those caches come from the launch snapshot while the store is
+        // still opening, and the Charge hero should not wait behind the hydration and R-R policy reads.
         // Resolve the O(days) lookups ONCE here (not on every body re-render): the selected day and the
         // readiness verdict. Both scan repo.days (up to 599 rows); doing it per-render was the stutter.
         let day = resolveDisplayDay()
         cachedDisplayDay = day
-        await reloadRRUnitPolicy()
         cachedReadiness = ReadinessEngine.evaluate(days: repo.days, today: day?.day)
         // Prior-day vitals carry, resolved ONCE here (never in body). Bound to today's own key so it can't
         // echo today's still-forming row; only on today (a past day's own row is the whole story).
@@ -1670,6 +1663,27 @@ struct LiquidTodayView: View {
             priorScored: priorScored,
             calibrationNights: calNights,
             todayKey: tkey)
+        // Rest seed: until this pass's own Rest read lands, resolve the score from the Rest series stored
+        // with the launch snapshot, through the same freshness gate. Only fills an empty score, so it can
+        // never replace a value a store read already produced.
+        if restScore == nil, let seed = repo.snapshotRestSeries {
+            let seedByDay = Dictionary(seed.map { ($0.day, $0.value) }, uniquingKeysWith: { _, last in last })
+            restScore = TodayView.freshRestScore(
+                todayValue: seedByDay[selectedDayKey], lastDay: seed.last?.day,
+                lastValue: seed.last?.value, isTodaySelected: selectedDayOffset == 0,
+                todayKey: selectedDayKey)
+        }
+
+        // #989: today's hydration total + goal. One metricSeries row + a UserDefaults read, same as classic
+        // TodayView.reloadHydration(). Cleared when the feature is off so the card can't show a stale total.
+        if hydrationEnabled {
+            hydrationTotalML = await repo.hydrationTotal(day: Repository.localDayKey(Date()))
+            hydrationGoalML = repo.hydrationGoalML(profileSex: profile.sex)
+        } else {
+            hydrationTotalML = nil
+            hydrationGoalML = nil
+        }
+        await reloadRRUnitPolicy()
 
         let cal = Calendar.current
         let dayStart = cal.startOfDay(for: selectedLogicalDay)
@@ -1684,38 +1698,6 @@ struct LiquidTodayView: View {
         let from = cycleMarkers.last(where: { $0.day == selectedDayKey }).map { Int($0.value) } ?? calendarFrom
         let toExclusive = cycleMarkers.last(where: { $0.day == nextDayKey }).map { Int($0.value) } ?? calendarTo
         let to = max(from, toExclusive - 1)
-        // #1001: in-progress Effort for TODAY, over the SAME window resolved just above (the day-cycle
-        // onset when that mode is on, else calendar midnight → now) with the identical params the daily
-        // pass uses, so the live number matches what the engine will eventually persist. Below
-        // `StrainScorer.minReadings` the scorer returns nil and the read-outs fall back to the stored row
-        // — never a fabricated value. A navigated past day clears it.
-        let liveStrainLocal: Double?
-        if selectedDayOffset == 0 {
-            // An EXPLICIT limit, not the 8000 default: that default is chart-sized, and this read is
-            // whole-window. `hrSamples` is `ORDER BY ts ASC LIMIT`, so truncation drops the NEWEST rows —
-            // at the ~18k HR rows a real day banks, the default covered roughly the first ten hours and the
-            // live score silently stopped climbing after that. It failed safe (`effectiveEffort` takes the
-            // max, so the stored row simply won) which is why it went unnoticed. 200_000 is what every
-            // other whole-window HR consumer already passes.
-            let todayHr = await repo.hrSamples(from: from, to: to, limit: 200_000)
-            // #2460: the manual HR-max override, then Tanaka, exactly as AnalyticsEngine resolves it
-            // for the STORED day. These two numbers meet in `effectiveEffort`, which takes the larger,
-            // so a live value on the formula's yardstick outvoted an override set because the real
-            // maximum is above it. See `ProfileStore.effortHRmax`.
-            let maxHR = profile.effortHRmax
-            let restHR = day?.restingHr.map(Double.init) ?? StrainScorer.defaultRestingHR
-            let method = PuffinExperiment.effortMethod
-            let sex = profile.sex
-            // Fingerprinting and scoring a full day's HR samples is pure work. Keep it off the
-            // main actor so a Repository refresh cannot block an in-progress scroll.
-            liveStrainLocal = await Task.detached(priority: .utility) {
-                StrainScorer.strain(todayHr, maxHR: maxHR, restingHR: restHR,
-                                    method: method, sex: sex)
-            }.value
-        } else {
-            liveStrainLocal = nil
-        }
-        liveTodayStrain = liveStrainLocal
 
         async let restA = repo.exploreSeries(key: "sleep_performance", source: "my-whoop")
         async let stressA = repo.series(key: "stress", source: "my-whoop")
@@ -1753,6 +1735,40 @@ struct LiquidTodayView: View {
             todayValue: restByDay[selectedDayKey], lastDay: restSeries.last?.day,
             lastValue: restSeries.last?.value, isTodaySelected: selectedDayOffset == 0,
             todayKey: selectedDayKey)
+        // The live Effort below reads the selected day's whole HR stream (up to 200k rows) and scores it,
+        // the slowest step of this load, so it runs AFTER Rest has resolved rather than ahead of it.
+        // #1001: in-progress Effort for TODAY, over the SAME window resolved just above (the day-cycle
+        // onset when that mode is on, else calendar midnight → now) with the identical params the daily
+        // pass uses, so the live number matches what the engine will eventually persist. Below
+        // `StrainScorer.minReadings` the scorer returns nil and the read-outs fall back to the stored row
+        // — never a fabricated value. A navigated past day clears it.
+        let liveStrainLocal: Double?
+        if selectedDayOffset == 0 {
+            // An EXPLICIT limit, not the 8000 default: that default is chart-sized, and this read is
+            // whole-window. `hrSamples` is `ORDER BY ts ASC LIMIT`, so truncation drops the NEWEST rows —
+            // at the ~18k HR rows a real day banks, the default covered roughly the first ten hours and the
+            // live score silently stopped climbing after that. It failed safe (`effectiveEffort` takes the
+            // max, so the stored row simply won) which is why it went unnoticed. 200_000 is what every
+            // other whole-window HR consumer already passes.
+            let todayHr = await repo.hrSamples(from: from, to: to, limit: 200_000)
+            // #2460: the manual HR-max override, then Tanaka, exactly as AnalyticsEngine resolves it
+            // for the STORED day. These two numbers meet in `effectiveEffort`, which takes the larger,
+            // so a live value on the formula's yardstick outvoted an override set because the real
+            // maximum is above it. See `ProfileStore.effortHRmax`.
+            let maxHR = profile.effortHRmax
+            let restHR = day?.restingHr.map(Double.init) ?? StrainScorer.defaultRestingHR
+            let method = PuffinExperiment.effortMethod
+            let sex = profile.sex
+            // Fingerprinting and scoring a full day's HR samples is pure work. Keep it off the
+            // main actor so a Repository refresh cannot block an in-progress scroll.
+            liveStrainLocal = await Task.detached(priority: .utility) {
+                StrainScorer.strain(todayHr, maxHR: maxHR, restingHR: restHR,
+                                    method: method, sex: sex)
+            }.value
+        } else {
+            liveStrainLocal = nil
+        }
+        liveTodayStrain = liveStrainLocal
         // StressModel loops the full history to build its baseline — run it OFF the main actor so a big
         // history doesn't stutter the UI. Snapshot the inputs (value types) into the detached task.
         let storedStress = await stressA

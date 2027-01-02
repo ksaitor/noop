@@ -343,6 +343,12 @@ struct TrendsView: View {
         // count so a newly-banked/-scored night refreshes Rest reactively, like the other metrics that
         // read `repo.days` directly (and like the Android LaunchedEffect(days) twin).
         .task(id: repo.days.count) {
+            // Cold launch: plot Rest from the series stored with the launch snapshot while this read waits
+            // on the store opening, so the Rest line does not pop in after the rest of the screen.
+            if sleepPerfByDay.isEmpty, let seed = repo.snapshotRestSeries {
+                sleepPerfByDay = Dictionary(seed.map { ($0.day, $0.value) }, uniquingKeysWith: { _, last in last })
+                sleepPerfRevision += 1
+            }
             let s = await repo.exploreSeries(key: "sleep_performance", source: "my-whoop")
             sleepPerfByDay = Dictionary(s.map { ($0.day, $0.value) }, uniquingKeysWith: { _, last in last })
             sleepPerfRevision += 1

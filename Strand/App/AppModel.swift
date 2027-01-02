@@ -255,6 +255,9 @@ final class AppModel: ObservableObject {
         // the registry active id once the store opens. Single-device install keeps "my-whoop" throughout.
         self.ble = BLEManager(state: live, deviceId: deviceId)
         self.repo = Repository(deviceId: deviceId)
+        // Paint Today/Trends from the last session's rows while the store opens and the first refresh runs
+        // (stale-while-revalidate); that refresh replaces them. See `DashboardSnapshot`.
+        repo.hydrateFromSnapshot()
         self.coach = AICoachEngine(repo: repo)
         self.intelligence = IntelligenceEngine(repo: repo, profile: profile, deviceId: deviceId)
         // Route the engine's per-day scoring diagnostic into the SAME shareable strap log every other

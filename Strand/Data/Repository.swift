@@ -975,35 +975,17 @@ final class Repository: ObservableObject {
         let need = await unionMetricSeries(store: store, key: "sleep_need_min", from: fromDay, to: toDay)
         let debt = await unionMetricSeries(store: store, key: "sleep_debt_min", from: fromDay, to: toDay)
 
+        let inputs = DashboardSnapshotInputs(
+            imported: imported, computed: computed, apple: apple, activityFile: activityFile,
+            importedSleeps: impSleep, computedSleeps: compSleep,
+            sleepPerformance: perf, sleepConsistency: cons, sleepNeed: need, sleepDebt: debt)
+
         // Merge + sort OFF the main actor (FIX 3): the figures build, the two O(n log n) daily/sleep merges,
         // the source-row sort, and the freshness counts are all pure over the rows just read, so they run in
         // a detached task and the main actor stays free for SwiftUI during a deep-history refresh.
         let merged: MergedCaches = await Task.detached(priority: .utility) {
-            var fig: [String: ImportedSleepFigures] = [:]
-            for p in perf { fig[p.day, default: ImportedSleepFigures()].performancePct = p.value }
-            for p in cons { fig[p.day, default: ImportedSleepFigures()].consistencyPct = p.value }
-            for p in need { fig[p.day, default: ImportedSleepFigures()].needMin = p.value }
-            for p in debt { fig[p.day, default: ImportedSleepFigures()].debtMin = p.value }
-            // H5 (#509): a night the user hand-edited (userEdited) must keep its corrected sleep figures even
-            // when a WHOOP/Apple import also covers that day. The computed ("-noop") session carries the edit,
-            // and IntelligenceEngine re-keys the computed DAILY row from it; collect those edited days so the
-            // merge lets the computed row's SLEEP fields win there (imports still win on every un-edited day).
-            let editedDays = Self.userEditedDays(compSleep)
-            return MergedCaches(
-                importedSleep: fig,
-                days: Self.mergeActivityFileSteps(
-                    into: Self.mergeDaily(imported: imported, computed: computed, userEditedDays: editedDays),
-                    activityFile
-                ),
-                // From the two buckets BEFORE `mergeDaily` blends them: the rule needs to know which nights
-                // are imported and which are the wearer's own.
-                chargeBaselines: ChargeBaselines.resolve(imported: imported, own: computed,
-                                                         anchorDay: chargeAnchorDay,
-                                                         hrvEpoch: hrvEpoch, recoveryEpoch: recoveryEpoch),
-                sleeps: Self.mergeSleep(imported: impSleep, computed: compSleep),
-                vitalRows: Self.sourceRows(imported: imported, computed: computed, apple: apple),
-                freshness: Self.computeFreshness(imported: imported, computed: computed, apple: apple,
-                                                 importedSleeps: impSleep, computedSleeps: compSleep))
+            Self.mergeCaches(inputs, chargeAnchorDay: chargeAnchorDay,
+                             hrvEpoch: hrvEpoch, recoveryEpoch: recoveryEpoch)
         }.value
 
         // Generation guard (#review): if a newer refresh() started while this one merged off-actor, drop
@@ -1021,10 +1003,23 @@ final class Repository: ObservableObject {
             && merged.importedSleep == importedSleep
             && merged.vitalRows == vitalRows
             && merged.freshness == freshness
+        // Whatever this pass found, the caches now describe the store, not a launch snapshot.
+        servingSnapshot = false
+        // Only a full-window refresh may write the snapshot: a narrower one (the 120-day backfill refresh)
+        // would otherwise leave the next cold launch painting a truncated history. The first full refresh
+        // of a launch writes even when unchanged, so the Rest series stored beside the rows stays current.
+        if nDays >= Self.snapshotMinimumDays && (!unchanged || !snapshotSavedThisLaunch) {
+            scheduleSnapshotSave(inputs)
+        }
         guard !unchanged else { return }
 
-        // One consistent publish per refresh: assign every cache, flip `loaded`, then bump `refreshSeq` so
-        // the intraday-updating views reload exactly once for this real change.
+        publish(merged)
+    }
+
+    /// One consistent publish: assign every cache, flip `loaded`, then bump `refreshSeq` so the intraday-
+    /// updating views reload exactly once for this real change. Shared by `refresh()` and the launch
+    /// snapshot, so the two cannot publish a different set of caches.
+    private func publish(_ merged: MergedCaches) {
         self.importedSleep = merged.importedSleep
         self.days = merged.days
         self.chargeBaselines = merged.chargeBaselines
@@ -1044,6 +1039,113 @@ final class Repository: ObservableObject {
         // and an appended line after the bump is how that invariant quietly stops being true.
         self.exploreAllCache = nil
         self.refreshSeq += 1
+    }
+
+    /// The pure merge from the rows one refresh read to the published caches. `nonisolated` so it runs in a
+    /// detached task; the launch snapshot feeds it the same rows from disk, so both paths derive identically.
+    nonisolated private static func mergeCaches(_ inputs: DashboardSnapshotInputs, chargeAnchorDay: String,
+                                        hrvEpoch: Double, recoveryEpoch: Double) -> MergedCaches {
+        var fig: [String: ImportedSleepFigures] = [:]
+        for p in inputs.sleepPerformance { fig[p.day, default: ImportedSleepFigures()].performancePct = p.value }
+        for p in inputs.sleepConsistency { fig[p.day, default: ImportedSleepFigures()].consistencyPct = p.value }
+        for p in inputs.sleepNeed { fig[p.day, default: ImportedSleepFigures()].needMin = p.value }
+        for p in inputs.sleepDebt { fig[p.day, default: ImportedSleepFigures()].debtMin = p.value }
+        // H5 (#509): a night the user hand-edited (userEdited) must keep its corrected sleep figures even
+        // when a WHOOP/Apple import also covers that day. The computed ("-noop") session carries the edit,
+        // and IntelligenceEngine re-keys the computed DAILY row from it; collect those edited days so the
+        // merge lets the computed row's SLEEP fields win there (imports still win on every un-edited day).
+        let editedDays = Self.userEditedDays(inputs.computedSleeps)
+        return MergedCaches(
+            importedSleep: fig,
+            days: Self.mergeActivityFileSteps(
+                into: Self.mergeDaily(imported: inputs.imported, computed: inputs.computed,
+                                      userEditedDays: editedDays),
+                inputs.activityFile
+            ),
+            // From the two buckets BEFORE `mergeDaily` blends them: the rule needs to know which nights
+            // are imported and which are the wearer's own.
+            chargeBaselines: ChargeBaselines.resolve(imported: inputs.imported, own: inputs.computed,
+                                                     anchorDay: chargeAnchorDay,
+                                                     hrvEpoch: hrvEpoch, recoveryEpoch: recoveryEpoch),
+            sleeps: Self.mergeSleep(imported: inputs.importedSleeps, computed: inputs.computedSleeps),
+            vitalRows: Self.sourceRows(imported: inputs.imported, computed: inputs.computed, apple: inputs.apple),
+            freshness: Self.computeFreshness(imported: inputs.imported, computed: inputs.computed,
+                                             apple: inputs.apple, importedSleeps: inputs.importedSleeps,
+                                             computedSleeps: inputs.computedSleeps))
+    }
+
+    // MARK: Launch snapshot (stale-while-revalidate)
+
+    /// True while the published caches came from the launch snapshot and no refresh has yet confirmed
+    /// them against the store. Screens may use it to say the figures are being updated.
+    @Published private(set) var servingSnapshot = false
+
+    /// The resolved Rest (`sleep_performance`) series stored with the launch snapshot, so Today's Rest score
+    /// and the Trends Rest line can paint before their own store read lands. Each screen still runs that
+    /// read and replaces this; nil when no snapshot was served. Not @Published: a seed read once per load.
+    private(set) var snapshotRestSeries: [(day: String, value: Double)]?
+
+    /// The narrowest refresh window allowed to write the snapshot (see `refresh(days:)`).
+    static let snapshotMinimumDays = 4000
+
+    private var snapshotHydrateTask: Task<Void, Never>?
+    private var snapshotSaveTask: Task<Void, Never>?
+    private var snapshotSavedThisLaunch = false
+    /// Off until `hydrateFromSnapshot()` opts the app's own Repository in, so previews and tests (which
+    /// inject their own store) never read or overwrite the user's snapshot.
+    private var snapshotEnabled = false
+
+    /// Paint the dashboard from the last session's snapshot, before the store opens. Called once at launch.
+    /// The rows go through `mergeCaches`, the same derivation a refresh uses, with today's anchor day and
+    /// recalibration epochs. A refresh that publishes first wins: the snapshot only lands while nothing
+    /// has been loaded yet.
+    func hydrateFromSnapshot() {
+        snapshotEnabled = true
+        guard !loaded, snapshotHydrateTask == nil,
+              let dbPath = try? StorePaths.defaultDatabasePath() else { return }
+        let now = Date()
+        let chargeAnchorDay = AnalyticsEngine.dayString(Int(now.timeIntervalSince1970),
+                                                        offsetSec: TimeZone.current.secondsFromGMT(for: now))
+        let hrvEpoch = Baselines.hrvBaselineEpoch()
+        let recoveryEpoch = Baselines.recoveryBaselineEpoch()
+        snapshotHydrateTask = Task { @MainActor [weak self] in
+            let result: (MergedCaches, [DashboardSnapshotPoint]?)? = await Task.detached(priority: .userInitiated) {
+                guard let snap = DashboardSnapshotFile.load(databasePath: dbPath),
+                      !snap.inputs.imported.isEmpty || !snap.inputs.computed.isEmpty
+                else { return nil }
+                return (Self.mergeCaches(snap.inputs, chargeAnchorDay: chargeAnchorDay,
+                                         hrvEpoch: hrvEpoch, recoveryEpoch: recoveryEpoch),
+                        snap.restSeries)
+            }.value
+            guard let self, let (merged, rest) = result, !self.loaded else { return }
+            self.snapshotRestSeries = rest?.map { (day: $0.day, value: $0.value) }
+            self.servingSnapshot = true
+            self.publish(merged)
+        }
+    }
+
+    /// Write the snapshot for the rows a full refresh just read, plus the resolved Rest series. Coalesced:
+    /// a newer save cancels an older one still waiting on its Rest read. Off the main actor for the encode.
+    private func scheduleSnapshotSave(_ inputs: DashboardSnapshotInputs) {
+        guard snapshotEnabled, let dbPath = try? StorePaths.defaultDatabasePath() else { return }
+        snapshotSavedThisLaunch = true
+        snapshotSaveTask?.cancel()
+        snapshotSaveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let rest = await self.exploreSeries(key: "sleep_performance", source: "my-whoop")
+            guard !Task.isCancelled else { return }
+            let snapshot = DashboardSnapshot(
+                format: DashboardSnapshot.currentFormat, databasePath: dbPath, savedAt: Date(),
+                inputs: inputs, restSeries: rest.map { DashboardSnapshotPoint(day: $0.day, value: $0.value) })
+            await Task.detached(priority: .utility) {
+                if inputs.imported.isEmpty && inputs.computed.isEmpty {
+                    // Nothing to paint next launch; leave no copy of erased history behind.
+                    DashboardSnapshotFile.remove()
+                } else {
+                    DashboardSnapshotFile.save(snapshot)
+                }
+            }.value
+        }
     }
 
     /// Per-source coverage counts for the Freshness Pipeline card. Pure over the rows already read.
