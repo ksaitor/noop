@@ -365,7 +365,7 @@
     <string name="l10n_coach_screen_custom_model_id_6ffe2740">Eigene Modell-ID</string>
     <string name="l10n_coach_screen_disconnect_ed28e068">Trennen</string>
     <string name="l10n_coach_screen_disconnect_provider_fa13625c">Anbieter trennen</string>
-    <string name="l10n_coach_screen_e_g_gpt_4o_1da2e4d2">z. B. gpt-4o</string>
+    <string name="l10n_coach_screen_e_g_gpt_4o_1da2e4d2">z. B. gpt-6-luna</string>
     <string name="l10n_coach_screen_enter_any_model_id_the_provider_dce4bbcb">Gib eine Modell-ID ein, die der Anbieter akzeptiert.</string>
     <string name="l10n_coach_screen_fetch_models_from_provider_6654e1a0">Modelle von Anbietern abrufen</string>
     <string name="l10n_coach_screen_key_header_3f2a9b10">Schlüssel-Header</string>

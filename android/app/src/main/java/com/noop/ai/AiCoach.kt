@@ -749,6 +749,11 @@ class AiCoach(
             // models, which count hidden thinking tokens against max_completion_tokens — so 900 starved
             // them into truncated/empty replies even more readily. A cap, not a target.
             body.put("max_completion_tokens", 4096)
+            // GPT-6 defaults to medium reasoning (hidden tokens count against the cap and add
+            // latency); "none" matches GPT-4.x behaviour. Older reasoning models reject it.
+            if (provider == AiProvider.OPENAI && model.lowercase().startsWith("gpt-6")) {
+                body.put("reasoning_effort", "none")
+            }
         } else {
             body.put("temperature", 0.6)
             // #1074: 900 truncated detailed coaching replies mid-sentence on cloud providers (the reporter

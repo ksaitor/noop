@@ -54,13 +54,13 @@ final class AIProviderModelListTests: XCTestCase {
     func testOpenAIFiltersToGptAndOFamilies() {
         let body: [String: Any] = [
             "data": [
-                ["id": "gpt-4o"],
+                ["id": "gpt-6-luna"],
                 ["id": "o3-mini"],
                 ["id": "text-embedding-3-large"], // not gpt/o — drop
                 ["id": ""]                         // empty — drop
             ]
         ]
-        XCTAssertEqual(OpenAIClient().parseModels(body), ["gpt-4o", "o3-mini"])
+        XCTAssertEqual(OpenAIClient().parseModels(body), ["gpt-6-luna", "o3-mini"])
     }
 
     func testAnthropicKeepsAllNonEmptyIds() {

@@ -48,7 +48,7 @@ class GeminiModelParseTest {
     fun `malformed or empty bodies yield an empty list, never throw`() {
         assertEquals(emptyList<String>(), AiCoach.parseGeminiModels(""))
         assertEquals(emptyList<String>(), AiCoach.parseGeminiModels("not json"))
-        assertEquals(emptyList<String>(), AiCoach.parseGeminiModels("""{"data":[{"id":"gpt-4o"}]}"""))
+        assertEquals(emptyList<String>(), AiCoach.parseGeminiModels("""{"data":[{"id":"gpt-6-luna"}]}"""))
         assertEquals(emptyList<String>(), AiCoach.parseGeminiModels("""{"models":[]}"""))
     }
 

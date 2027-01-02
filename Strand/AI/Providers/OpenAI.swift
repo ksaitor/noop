@@ -90,6 +90,9 @@ struct OpenAIClient: AIProviderClient {
         // reply complete (a cap, not a target — the system prompt keeps it short). Matches Gemini + Android.
         if modernParams {
             body["max_completion_tokens"] = 4096
+            // GPT-6 defaults to medium reasoning, whose hidden tokens count against the cap above
+            // and add latency; "none" matches GPT-4.x behaviour. Older reasoning models reject it.
+            if model.lowercased().hasPrefix("gpt-6") { body["reasoning_effort"] = "none" }
         } else {
             body["temperature"] = 0.6
             body["max_tokens"] = 4096
